@@ -1,7 +1,7 @@
 //! Module for configuring the cache system.
 
 use anyhow::{Context, Result, anyhow, bail};
-use directories_next::ProjectDirs;
+use directories::ProjectDirs;
 use log::{trace, warn};
 use serde::{
     Deserialize,

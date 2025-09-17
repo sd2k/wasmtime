@@ -631,3 +631,8 @@ debug = "line-tables-only"
 inherits = "release"
 codegen-units = 1
 lto = true
+
+[patch.crates-io]
+cap-primitives = { git = "https://github.com/sd2k/cap-std", branch = "bump-rand" }
+cap-rand = { git = "https://github.com/sd2k/cap-std", branch = "bump-rand" }
+cap-std = { git = "https://github.com/sd2k/cap-std", branch = "bump-rand" }

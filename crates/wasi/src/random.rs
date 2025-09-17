@@ -51,15 +51,12 @@ impl Default for WasiRandomCtx {
     fn default() -> Self {
         // For the insecure random API, use `SmallRng`, which is fast. It's
         // also insecure, but that's the deal here.
-        let insecure_random = Box::new(
-            cap_rand::rngs::SmallRng::from_rng(cap_rand::thread_rng(cap_rand::ambient_authority()))
-                .unwrap(),
-        );
+        let mut rng = cap_rand::thread_rng(cap_rand::ambient_authority());
+        let insecure_random = Box::new(cap_rand::rngs::SmallRng::from_rng(&mut rng));
         // For the insecure random seed, use a `u128` generated from
         // `thread_rng()`, so that it's not guessable from the insecure_random
         // API.
-        let insecure_random_seed =
-            cap_rand::thread_rng(cap_rand::ambient_authority()).r#gen::<u128>();
+        let insecure_random_seed = cap_rand::thread_rng(cap_rand::ambient_authority()).random();
         Self {
             random: thread_rng(),
             insecure_random,
@@ -109,10 +106,6 @@ impl RngCore for Deterministic {
             *b = self.cycle.next().expect("infinite sequence");
         }
     }
-    fn try_fill_bytes(&mut self, buf: &mut [u8]) -> Result<(), cap_rand::Error> {
-        self.fill_bytes(buf);
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -122,7 +115,7 @@ mod test {
     fn deterministic() {
         let mut det = Deterministic::new(vec![1, 2, 3, 4]);
         let mut buf = vec![0; 1024];
-        det.try_fill_bytes(&mut buf).expect("get randomness");
+        det.fill_bytes(&mut buf);
         for (ix, b) in buf.iter().enumerate() {
             assert_eq!(*b, (ix % 4) as u8 + 1)
         }
@@ -132,5 +125,5 @@ mod test {
 pub fn thread_rng() -> Box<dyn RngCore + Send> {
     use cap_rand::{Rng, SeedableRng};
     let mut rng = cap_rand::thread_rng(cap_rand::ambient_authority());
-    Box::new(cap_rand::rngs::StdRng::from_seed(rng.r#gen()))
+    Box::new(cap_rand::rngs::StdRng::from_seed(rng.random()))
 }

@@ -1,30 +1,30 @@
 use crate::p2::bindings::random::{insecure, insecure_seed, random};
 use crate::random::WasiRandomCtx;
-use cap_rand::{Rng, distributions::Standard};
+use cap_rand::{Rng, distr::StandardUniform};
 
 impl random::Host for WasiRandomCtx {
     fn get_random_bytes(&mut self, len: u64) -> anyhow::Result<Vec<u8>> {
         Ok((&mut self.random)
-            .sample_iter(Standard)
+            .sample_iter(StandardUniform)
             .take(len as usize)
             .collect())
     }
 
     fn get_random_u64(&mut self) -> anyhow::Result<u64> {
-        Ok(self.random.sample(Standard))
+        Ok(self.random.sample(StandardUniform))
     }
 }
 
 impl insecure::Host for WasiRandomCtx {
     fn get_insecure_random_bytes(&mut self, len: u64) -> anyhow::Result<Vec<u8>> {
         Ok((&mut self.insecure_random)
-            .sample_iter(Standard)
+            .sample_iter(StandardUniform)
             .take(len as usize)
             .collect())
     }
 
     fn get_insecure_random_u64(&mut self) -> anyhow::Result<u64> {
-        Ok(self.insecure_random.sample(Standard))
+        Ok(self.insecure_random.sample(StandardUniform))
     }
 }
 

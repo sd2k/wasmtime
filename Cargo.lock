@@ -366,8 +366,7 @@ dependencies = [
 [[package]]
 name = "cap-primitives"
 version = "3.4.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0a1e394ed14f39f8bc26f59d4c0c010dbe7f0a1b9bafff451b1f98b67c8af62a"
+source = "git+https://github.com/sd2k/cap-std?branch=bump-rand#69a505e81e3722a9041e7e0692fea3dde0f4409e"
 dependencies = [
  "ambient-authority",
  "fs-set-times",
@@ -377,25 +376,24 @@ dependencies = [
  "maybe-owned",
  "rustix 1.0.3",
  "rustix-linux-procfs",
- "windows-sys 0.59.0",
+ "windows-sys 0.52.0",
  "winx",
 ]
 
 [[package]]
 name = "cap-rand"
 version = "3.4.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0acb89ccf798a28683f00089d0630dfaceec087234eae0d308c05ddeaa941b40"
+source = "git+https://github.com/sd2k/cap-std?branch=bump-rand#69a505e81e3722a9041e7e0692fea3dde0f4409e"
 dependencies = [
  "ambient-authority",
- "rand 0.8.5",
+ "rand 0.9.2",
+ "rand_distr",
 ]
 
 [[package]]
 name = "cap-std"
 version = "3.4.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "07c0355ca583dd58f176c3c12489d684163861ede3c9efa6fd8bba314c984189"
+source = "git+https://github.com/sd2k/cap-std?branch=bump-rand#69a505e81e3722a9041e7e0692fea3dde0f4409e"
 dependencies = [
  "cap-primitives",
  "io-extras",
@@ -2496,6 +2494,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841"
 dependencies = [
  "autocfg",
+ "libm",
 ]
 
 [[package]]
@@ -2918,6 +2917,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "99d9a13982dcf210057a8a78572b2217b667c3beacbf3a0d8b454f6f82837d38"
 dependencies = [
  "getrandom 0.3.1",
+]
+
+[[package]]
+name = "rand_distr"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a8615d50dcf34fa31f7ab52692afec947c4dd0ab803cc87cb3b0b4570ff7463"
+dependencies = [
+ "num-traits",
+ "rand 0.9.2",
 ]
 
 [[package]]

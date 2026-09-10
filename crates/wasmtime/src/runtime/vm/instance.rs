@@ -174,12 +174,12 @@ struct FuncRefInitCache {
     /// `DefinedFuncIndex`. Points into the `Arc<CompiledFunctionsTable>` held
     /// alive by `Instance::runtime_info`.
     wasm_locs: SendSyncPtr<[wasmtime_environ::FunctionLoc]>,
-    /// Sorted `DefinedFuncIndex`es that have an `ArrayToWasmTrampoline`
-    /// (a sparse namespace: only escaping functions get one), parallel to
-    /// `array_locs`.
-    array_indices: SendSyncPtr<[wasmtime_environ::FuncKeyIndex]>,
-    /// Locations of the `ArrayToWasmTrampoline` namespace, parallel to
-    /// `array_indices`.
+    /// `DefinedFuncIndex` → index into `array_locs` of that function's
+    /// `ArrayToWasmTrampoline` (a sparse namespace: only escaping functions
+    /// get one; `u32::MAX` otherwise). Points into the per-module map owned by
+    /// `CompiledModule::array_trampoline_slots`.
+    array_slots: SendSyncPtr<[u32]>,
+    /// Locations of the `ArrayToWasmTrampoline` namespace.
     array_locs: SendSyncPtr<[wasmtime_environ::FunctionLoc]>,
 }
 
@@ -922,14 +922,13 @@ impl Instance {
         // store's text section which the locations are relative to.
         let (array_call, wasm_call) = unsafe {
             let wasm_loc = &cache.wasm_locs.as_ref()[def_index.index()];
-            let array_slot = cache
-                .array_indices
-                .as_ref()
-                .binary_search(&wasmtime_environ::FuncKeyIndex::from_raw(
-                    def_index.as_u32(),
-                ))
-                .expect("defined function should have an array-call trampoline");
-            let array_loc = &cache.array_locs.as_ref()[array_slot];
+            let array_slot = cache.array_slots.as_ref()[def_index.index()];
+            assert_ne!(
+                array_slot,
+                u32::MAX,
+                "defined function should have an array-call trampoline"
+            );
+            let array_loc = &cache.array_locs.as_ref()[array_slot as usize];
             assert!(
                 !wasm_loc.is_empty() && !array_loc.is_empty(),
                 "defined function should be present"
@@ -986,17 +985,18 @@ impl Instance {
                     DefinedFuncIndex::from_u32(0),
                 )))
                 .expect("module with defined functions has a wasm function namespace");
-            let (array_indices, array_locs) = index
+            let (_indices, array_locs) = index
                 .sparse_func_locs(namespace(FuncKey::ArrayToWasmTrampoline(
                     module_index,
                     DefinedFuncIndex::from_u32(0),
                 )))
                 .expect("module with defined functions has a trampoline namespace");
+            let array_slots = module.compiled_module().array_trampoline_slots();
 
             this.funcref_init_cache = Some(FuncRefInitCache {
                 text: SendSyncPtr::new(text),
                 wasm_locs: SendSyncPtr::new(NonNull::from(wasm_locs)),
-                array_indices: SendSyncPtr::new(NonNull::from(array_indices)),
+                array_slots: SendSyncPtr::new(NonNull::from(array_slots)),
                 array_locs: SendSyncPtr::new(NonNull::from(array_locs)),
             });
         }

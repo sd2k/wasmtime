@@ -25,6 +25,11 @@ pub struct CompiledModule {
     index: Arc<CompiledFunctionsTable>,
     /// Sorted list, by function index, of names we have for this module.
     func_names: Vec<FunctionName>,
+    /// Lazily built dense map from `DefinedFuncIndex` to the position of that
+    /// function's `ArrayToWasmTrampoline` within the sparse namespace's
+    /// `FunctionLoc` slice (`u32::MAX` when it has none). See
+    /// [`Self::array_trampoline_slots`].
+    array_trampoline_slots: crate::sync::OnceLock<Box<[u32]>>,
 }
 
 impl CompiledModule {
@@ -58,10 +63,38 @@ impl CompiledModule {
             meta: info.meta,
             index,
             func_names: info.func_names,
+            array_trampoline_slots: crate::sync::OnceLock::new(),
         };
         ret.register_profiling(profiler)?;
 
         Ok(ret)
+    }
+
+    /// Returns, for every defined function, the index into the
+    /// `ArrayToWasmTrampoline` namespace's location slice (as returned by
+    /// `CompiledFunctionsTable::sparse_func_locs`) of its trampoline, or
+    /// `u32::MAX` if the function has no trampoline.
+    ///
+    /// Built on first use and shared by every instance of this module so that
+    /// initializing a defined function's `VMFuncRef` is an array index rather
+    /// than a binary search over the sparse namespace.
+    pub(crate) fn array_trampoline_slots(&self) -> &[u32] {
+        self.array_trampoline_slots.get_or_init(|| {
+            let num_defined = self.module.functions.len() - self.module.num_imported_funcs;
+            let mut slots = vec![u32::MAX; num_defined].into_boxed_slice();
+            let namespace = FuncKey::ArrayToWasmTrampoline(
+                self.module.module_index,
+                DefinedFuncIndex::from_u32(0),
+            )
+            .into_parts()
+            .0;
+            if let Some((indices, _locs)) = self.index.sparse_func_locs(namespace) {
+                for (slot, key_index) in indices.iter().enumerate() {
+                    slots[key_index.into_raw() as usize] = u32::try_from(slot).unwrap();
+                }
+            }
+            slots
+        })
     }
 
     fn register_profiling(&mut self, profiler: &dyn ProfilingAgent) -> Result<()> {

@@ -422,6 +422,40 @@ impl CompiledFunctionsTable {
         if index < end { Some(index) } else { None }
     }
 
+    /// Get the locations of every function in the dense `namespace`, indexed
+    /// by the key's index within that namespace.
+    ///
+    /// Returns `None` if `namespace` is not dense or has no functions. Entries
+    /// for functions that were not compiled are empty (see
+    /// [`FunctionLoc::is_empty`]).
+    pub fn dense_func_locs(&self, namespace: FuncKeyNamespace) -> Option<&[FunctionLoc]> {
+        if !Self::is_dense(namespace.kind()) {
+            return None;
+        }
+        let ns_idx = self.namespace_index(namespace)?;
+        self.func_locs.get_range(self.func_loc_range(ns_idx))
+    }
+
+    /// Get the sorted key indices and the matching locations of every function
+    /// in the sparse `namespace`.
+    ///
+    /// The two slices are parallel: `locs[i]` is the location of the function
+    /// whose key index is `indices[i]`. Returns `None` if `namespace` is dense
+    /// or has no functions.
+    pub fn sparse_func_locs(
+        &self,
+        namespace: FuncKeyNamespace,
+    ) -> Option<(&[FuncKeyIndex], &[FunctionLoc])> {
+        if Self::is_dense(namespace.kind()) {
+            return None;
+        }
+        let ns_idx = self.namespace_index(namespace)?;
+        let indices = self.sparse_indices.get_range(self.sparse_range(ns_idx))?;
+        let locs = self.func_locs.get_range(self.func_loc_range(ns_idx))?;
+        debug_assert_eq!(indices.len(), locs.len());
+        Some((indices, locs))
+    }
+
     /// Get the location of the function associated with the given `key` inside
     /// the text section, if any.
     #[inline]

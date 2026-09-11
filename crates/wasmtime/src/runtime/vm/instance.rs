@@ -144,10 +144,43 @@ pub struct Instance {
     /// cross-thread stuff used in `InstancePre`)
     store: Option<VMStoreRawPtr>,
 
+    /// Lazily resolved lookups shared by every defined-function `VMFuncRef`
+    /// this instance initializes; see [`FuncRefInitCache`].
+    funcref_init_cache: Option<FuncRefInitCache>,
+
     /// Additional context used by compiled wasm code. This field is last, and
     /// represents a dynamically-sized array that extends beyond the nominal
     /// end of the struct (similar to a flexible array member).
     vmctx: OwnedVMContext<VMContext>,
+}
+
+/// Per-instance constants for initializing defined-function `VMFuncRef`s.
+///
+/// Every defined function's `array_call` and `wasm_call` pointers are the
+/// store's text base plus a `FunctionLoc` from one of two dense namespaces of
+/// the module's `CompiledFunctionsTable`. Resolving the `StoreCode` through the
+/// `ModuleRegistry` and searching for those namespaces once per instance turns
+/// each `ref.func` (thousands of them in the synthesized start function of a
+/// module whose funcref table could not be initialized lazily) into two array
+/// indexings.
+struct FuncRefInitCache {
+    /// Base of the `StoreCode` text section.
+    ///
+    /// The `StoreCode` is owned by the store's `ModuleRegistry`, which outlives
+    /// every instance in the store, so the pointer stays valid for the
+    /// lifetime of the cache.
+    text: SendSyncPtr<u8>,
+    /// `FunctionLoc`s of the `DefinedWasmFunction` namespace, indexed by
+    /// `DefinedFuncIndex`. Points into the `Arc<CompiledFunctionsTable>` held
+    /// alive by `Instance::runtime_info`.
+    wasm_locs: SendSyncPtr<[wasmtime_environ::FunctionLoc]>,
+    /// `DefinedFuncIndex` → index into `array_locs` of that function's
+    /// `ArrayToWasmTrampoline` (a sparse namespace: only escaping functions
+    /// get one; `u32::MAX` otherwise). Points into the per-module map owned by
+    /// `CompiledModule::array_trampoline_slots`.
+    array_slots: SendSyncPtr<[u32]>,
+    /// Locations of the `ArrayToWasmTrampoline` namespace.
+    array_locs: SendSyncPtr<[wasmtime_environ::FunctionLoc]>,
 }
 
 impl Instance {
@@ -209,6 +242,7 @@ impl Instance {
             #[cfg(feature = "wmemcheck")]
             wmemcheck_state,
             store: None,
+            funcref_init_cache: None,
             vmctx: OwnedVMContext::new(),
         })?;
 
@@ -871,7 +905,7 @@ impl Instance {
     /// Initializes a defined function's `VMFuncRef` in-place and then returns a
     /// pointer to that location.
     fn initialize_defined_funcref(
-        self: Pin<&mut Self>,
+        mut self: Pin<&mut Self>,
         registry: &ModuleRegistry,
         def_index: DefinedFuncIndex,
     ) -> Option<NonNull<VMFuncRef>> {
@@ -880,19 +914,95 @@ impl Instance {
         let func = &module.functions[index];
         let type_index = func.signature.unwrap_engine_type_index();
         let vmctx_offset = self.offsets().vmctx_func_ref(func.func_ref);
-        let array_to_wasm_key = FuncKey::ArrayToWasmTrampoline(module.module_index, def_index);
-        let wasm_key = FuncKey::DefinedWasmFunction(module.module_index, def_index);
-        // SAFETY: the type/offset/keys here are all valid for the defined
-        // function at `def_index`.
+
+        let cache = self.as_mut().funcref_init_cache(registry);
+        // SAFETY: the cache's slices point into the `CompiledFunctionsTable`
+        // kept alive by `self.runtime_info` and are indexed by
+        // `DefinedFuncIndex` (dense namespaces), and `text` is the base of the
+        // store's text section which the locations are relative to.
+        let (array_call, wasm_call) = unsafe {
+            let wasm_loc = &cache.wasm_locs.as_ref()[def_index.index()];
+            let array_slot = cache.array_slots.as_ref()[def_index.index()];
+            assert_ne!(
+                array_slot,
+                u32::MAX,
+                "defined function should have an array-call trampoline"
+            );
+            let array_loc = &cache.array_locs.as_ref()[array_slot as usize];
+            assert!(
+                !wasm_loc.is_empty() && !array_loc.is_empty(),
+                "defined function should be present"
+            );
+            let text = cache.text.as_non_null();
+            let array_call = text.add(usize::try_from(array_loc.start).unwrap());
+            let wasm_call = text.add(usize::try_from(wasm_loc.start).unwrap());
+            (array_call, wasm_call)
+        };
+
+        let array_call = VmPtr::from(array_call.cast());
+        let wasm_call = Some(VmPtr::from(wasm_call.cast::<VMWasmCallFunction>()));
+        let vmctx = VMOpaqueContext::from_vmcontext(self.vmctx()).into();
+
+        // SAFETY: the offset calculated here should be correct with
+        // `self.offsets`
+        let func_ref_ptr = unsafe { self.vmctx_plus_offset_raw::<VMFuncRef>(vmctx_offset) };
+
+        // SAFETY: the `func_ref_ptr` should be valid as it's within our
+        // `VMContext` area.
         unsafe {
-            self.initialize_and_return_funcref(
-                registry,
+            func_ref_ptr.write(VMFuncRef {
+                array_call,
+                wasm_call,
+                vmctx,
                 type_index,
-                vmctx_offset,
-                array_to_wasm_key,
-                wasm_key,
-            )
+            });
         }
+
+        Some(func_ref_ptr)
+    }
+
+    /// Returns the constants used to initialize defined-function funcrefs,
+    /// resolving them from `registry` on first use.
+    fn funcref_init_cache(self: Pin<&mut Self>, registry: &ModuleRegistry) -> &FuncRefInitCache {
+        // SAFETY: not moving data out of `self`.
+        let this = unsafe { self.get_unchecked_mut() };
+        if this.funcref_init_cache.is_none() {
+            let module = match &this.runtime_info {
+                ModuleRuntimeInfo::Module(m) => m,
+                ModuleRuntimeInfo::Bare(_) => panic!("funcref impossible in fake module"),
+            };
+            let store_code = registry
+                .store_code(module.engine_code())
+                .expect("module not in store");
+            let text = NonNull::from(store_code.text()).cast::<u8>();
+
+            let module_index = module.env_module().module_index;
+            let index = module.compiled_module().index();
+            let namespace = |key: FuncKey| key.into_parts().0;
+            let wasm_locs = index
+                .dense_func_locs(namespace(FuncKey::DefinedWasmFunction(
+                    module_index,
+                    DefinedFuncIndex::from_u32(0),
+                )))
+                .expect("module with defined functions has a wasm function namespace");
+            let (_indices, array_locs) = index
+                .sparse_func_locs(namespace(FuncKey::ArrayToWasmTrampoline(
+                    module_index,
+                    DefinedFuncIndex::from_u32(0),
+                )))
+                .expect("module with defined functions has a trampoline namespace");
+            let array_slots = module.compiled_module().array_trampoline_slots();
+
+            this.funcref_init_cache = Some(FuncRefInitCache {
+                text: SendSyncPtr::new(text),
+                wasm_locs: SendSyncPtr::new(NonNull::from(wasm_locs)),
+                array_slots: SendSyncPtr::new(NonNull::from(array_slots)),
+                array_locs: SendSyncPtr::new(NonNull::from(array_locs)),
+            });
+        }
+        this.funcref_init_cache
+            .as_ref()
+            .expect("cache was just populated")
     }
 
     fn get_start_func_ref(

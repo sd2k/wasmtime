@@ -276,14 +276,29 @@ pub unsafe fn reset_with_pagemap(
         },
     };
 
-    // For now use a fixed set of regions on the stack, but in the future this
-    // may want to use a dynamically allocated vector for more regions for
-    // example.
+    // A fixed set of regions on the stack is used per ioctl. When a guest
+    // dirties more than `MAX_REGIONS` disjoint runs of pages the kernel stops
+    // the walk early with the buffer full, so the scan below is reissued from
+    // `walk_end` until either the end of memory is reached or the
+    // `keep_resident` page budget is exhausted.
     const MAX_REGIONS: usize = 32;
     let mut storage = [MaybeUninit::uninit(); MAX_REGIONS];
 
-    let scan_arg = PageMapScanBuilder::new(ptr::slice_from_raw_parts(ptr, len.byte_count()))
-        .max_pages(keep_resident.byte_count() / host_page_size)
+    let end = ptr.wrapping_add(len.byte_count()).cast_const();
+    let mut cursor = ptr.cast_const();
+    let mut bytes_resident = 0;
+
+    while cursor < end {
+        let pages_remaining = (keep_resident.byte_count() - bytes_resident) / host_page_size;
+        if pages_remaining == 0 {
+            break;
+        }
+
+        let scan_arg = PageMapScanBuilder::new(ptr::slice_from_raw_parts(
+            cursor,
+            end.addr() - cursor.addr(),
+        ))
+        .max_pages(pages_remaining)
         // We specifically want pages that are NOT backed by the zero page or
         // backed by files. Such pages mean that they haven't changed from their
         // original contents, so they're inverted.
@@ -301,48 +316,69 @@ pub unsafe fn reset_with_pagemap(
         .return_mask(Categories::empty())
         .build(&mut storage);
 
-    // SAFETY: this should be a safe ioctl as we control the fd we're operating
-    // on plus all of `scan_arg`, but this relies on `Ioctl` below being the
-    // correct implementation and such.
-    let result = match unsafe { ioctl(&pagemap.0, scan_arg) } {
-        Ok(result) => result,
+        // SAFETY: this should be a safe ioctl as we control the fd we're
+        // operating on plus all of `scan_arg`, but this relies on `Ioctl`
+        // below being the correct implementation and such.
+        let result = match unsafe { ioctl(&pagemap.0, scan_arg) } {
+            Ok(result) => result,
 
-        // If the ioctl fails for whatever reason, we at least tried, so fall
-        // back to the default behavior.
-        //
-        // SAFETY: the safety requirement of
-        // `pagemap_disabled::reset_with_pagemap` is the same as this function.
-        Err(err) => unsafe {
-            log::warn!("failed pagemap scan {err}");
-            return crate::runtime::vm::pagemap_disabled::reset_with_pagemap(
-                None,
-                ptr,
-                len,
-                keep_resident,
-                reset_manually,
-                decommit,
-            );
-        },
-    };
+            // If the very first ioctl fails, fall back to the default behavior
+            // for the whole region.
+            //
+            // SAFETY: the safety requirement of
+            // `pagemap_disabled::reset_with_pagemap` is the same as this
+            // function.
+            Err(err) if cursor == ptr.cast_const() => unsafe {
+                log::warn!("failed pagemap scan {err}");
+                return crate::runtime::vm::pagemap_disabled::reset_with_pagemap(
+                    None,
+                    ptr,
+                    len,
+                    keep_resident,
+                    reset_manually,
+                    decommit,
+                );
+            },
 
-    // For all regions that were written in the scan reset them manually, then
-    // afterwards decommit everything else.
-    let mut bytes_resident = 0;
-    for region in result.regions() {
-        // SAFETY: we're relying on Linux to pass in valid region ranges within
-        // the `ptr/len` we specified to the original syscall.
-        unsafe {
-            reset_manually(&mut *region.region().cast_mut());
+            // A later ioctl failing leaves everything before `cursor` already
+            // reset, so decommit the remainder below.
+            Err(err) => {
+                log::warn!("failed pagemap scan {err}");
+                break;
+            }
+        };
+
+        // For all regions that were written in the scan reset them manually.
+        for region in result.regions() {
+            // SAFETY: we're relying on Linux to pass in valid region ranges
+            // within the `cursor/end` we specified to the syscall.
+            unsafe {
+                reset_manually(&mut *region.region().cast_mut());
+            }
+            bytes_resident += region.len();
         }
-        bytes_resident += region.len();
+
+        let walk_end = result.walk_end();
+        let buffer_full = result.regions().len() == MAX_REGIONS;
+        // Guard against a kernel that reports no progress to avoid spinning.
+        if walk_end <= cursor {
+            break;
+        }
+        cursor = walk_end;
+
+        // The walk stopped before the end of memory either because the region
+        // buffer filled up (retry from `walk_end`) or because `max_pages` was
+        // reached (the rest is decommitted below).
+        if !buffer_full {
+            break;
+        }
     }
 
-    // Report everything after `walk_end` to the end of memory as memory that
-    // must be decommitted as the scan didn't reach it. Note that if `walk_end`
+    // Report everything after `cursor` to the end of memory as memory that
+    // must be decommitted as the scan didn't reach it. Note that if `cursor`
     // is already at the end of memory then the byte size of the decommitted
     // memory here will be 0 meaning that this is a noop.
-    let scan_size = result.walk_end().addr() - ptr.addr();
-    decommit(result.walk_end().cast_mut(), len.byte_count() - scan_size);
+    decommit(cursor.cast_mut(), end.addr() - cursor.addr());
 
     bytes_resident
 }
@@ -642,6 +678,7 @@ mod ioctl {
 mod tests {
     use super::ioctl::*;
     use crate::prelude::*;
+    use crate::runtime::vm::HostAlignedByteCount;
     use rustix::ioctl::*;
     use rustix::mm::*;
     use std::fs::File;
@@ -953,6 +990,80 @@ mod tests {
             result.regions()[0].categories(),
             Categories::WRITTEN | Categories::PFNZERO
         );
+    }
+
+    /// More disjoint dirty regions than fit in one ioctl's region buffer must
+    /// all be reset manually with nothing left to decommit.
+    #[test]
+    fn reset_many_regions() {
+        if !ioctl_supported() {
+            return;
+        }
+        let page_size = rustix::param::page_size();
+        let pages = 200;
+        let mmap = MmapAnonymous::new(pages);
+        // Dirty every other page: 100 disjoint regions.
+        for page in (0..pages).step_by(2) {
+            mmap.write(page);
+        }
+
+        let pagemap = super::PageMap::new().unwrap();
+        let len = HostAlignedByteCount::new(mmap.len).unwrap();
+        let mut reset_bytes = 0;
+        let mut decommitted = 0;
+        let resident = unsafe {
+            super::reset_with_pagemap(
+                Some(&pagemap),
+                mmap.ptr.cast(),
+                len,
+                len,
+                |slice| {
+                    reset_bytes += slice.len();
+                    slice.fill(0);
+                },
+                |_, decommit_len| decommitted += decommit_len,
+            )
+        };
+        assert_eq!(resident, (pages / 2) * page_size);
+        assert_eq!(reset_bytes, (pages / 2) * page_size);
+        assert_eq!(decommitted, 0);
+        for page in 0..pages {
+            let byte = unsafe {
+                std::ptr::read_volatile(mmap.ptr.cast::<u8>().add(page * page_size))
+            };
+            assert_eq!(byte, 0, "page {page} not reset");
+        }
+
+        // With a page budget smaller than the dirty set only the budget is
+        // reset and the tail is decommitted.
+        for page in (0..pages).step_by(2) {
+            mmap.write(page);
+        }
+        let keep = HostAlignedByteCount::new(40 * page_size).unwrap();
+        let mut reset_bytes = 0;
+        let mut decommit_start = ptr::null_mut();
+        let mut decommitted = 0;
+        let resident = unsafe {
+            super::reset_with_pagemap(
+                Some(&pagemap),
+                mmap.ptr.cast(),
+                len,
+                keep,
+                |slice| reset_bytes += slice.len(),
+                |start, decommit_len| {
+                    decommit_start = start;
+                    decommitted = decommit_len;
+                },
+            )
+        };
+        assert_eq!(resident, 40 * page_size);
+        assert_eq!(reset_bytes, 40 * page_size);
+        assert!(decommitted > 0);
+        assert_eq!(decommit_start.addr() + decommitted, mmap.end().addr());
+        // The 40 dirty pages within budget are the even pages 0..80; the walk
+        // stops on or just before the 41st dirty page.
+        let scanned_pages = (decommit_start.addr() - mmap.ptr.addr()) / page_size;
+        assert!((79..=80).contains(&scanned_pages), "{scanned_pages}");
     }
 
     #[test]
